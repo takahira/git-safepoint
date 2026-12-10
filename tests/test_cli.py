@@ -469,5 +469,81 @@ class ListRefsOrdering(unittest.TestCase):
         self.assertEqual(rows[0][0], high)
         self.assertEqual(rows[1][0], low)
 
+class RestorePathRelativeToCwdTest(unittest.TestCase):
+    """``restore <path>`` / ``--dir`` resolve against the invocation directory
+    (``--repo``, default the cwd), like git's own pathspecs. They used to be
+    read as repo-ROOT-relative, so ``cd repo/src; restore <id> a.txt``
+    overwrote the root ``a.txt`` instead of ``src/a.txt``."""
+
+    def setUp(self):
+        self.repo = helpers.make_repo()
+        helpers.write_file(self.repo, "a.txt", "root-v1")
+        helpers.write_file(self.repo, "src/a.txt", "src-v1")
+        helpers.write_file(self.repo, "src/sub/b.txt", "b-v1")
+        self.sid = engine.capture(
+            self.repo, via="manual", debounce=0, force=True).id
+        helpers.write_file(self.repo, "a.txt", "root-v2")
+        helpers.write_file(self.repo, "src/a.txt", "src-v2")
+        helpers.write_file(self.repo, "src/sub/b.txt", "b-v2")
+        self.old_cwd = os.getcwd()
+
+    def tearDown(self):
+        os.chdir(self.old_cwd)
+        helpers.cleanup(self.repo)
+
+    def test_path_from_subdir_restores_the_subdir_file(self):
+        os.chdir(os.path.join(self.repo, "src"))
+        rc, _, err = run_cli(["restore", self.sid, "a.txt", "--no-backup"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(helpers.read_file(self.repo, "src/a.txt"), b"src-v1")
+        self.assertEqual(helpers.read_file(self.repo, "a.txt"), b"root-v2")
+
+    def test_path_from_root_still_restores_the_root_file(self):
+        os.chdir(self.repo)
+        rc, _, err = run_cli(["restore", self.sid, "a.txt", "--no-backup"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(helpers.read_file(self.repo, "a.txt"), b"root-v1")
+        self.assertEqual(helpers.read_file(self.repo, "src/a.txt"), b"src-v2")
+
+    def test_explicit_root_repo_keeps_root_relative_paths(self):
+        rc, _, err = run_cli(["--repo", self.repo, "restore", self.sid,
+                              "src/a.txt", "--no-backup"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(helpers.read_file(self.repo, "src/a.txt"), b"src-v1")
+
+    def test_dir_from_subdir_restores_the_subdir_subtree(self):
+        os.chdir(os.path.join(self.repo, "src"))
+        rc, _, err = run_cli(["restore", self.sid, "--dir", "sub", "--no-backup"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(helpers.read_file(self.repo, "src/sub/b.txt"), b"b-v1")
+        self.assertEqual(helpers.read_file(self.repo, "src/a.txt"), b"src-v2")
+
+    def test_dir_dot_from_subdir_is_only_that_subtree(self):
+        os.chdir(os.path.join(self.repo, "src"))
+        rc, _, err = run_cli(["restore", self.sid, "--dir", ".", "--no-backup"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(helpers.read_file(self.repo, "src/a.txt"), b"src-v1")
+        self.assertEqual(helpers.read_file(self.repo, "a.txt"), b"root-v2")
+
+    def test_parent_relative_and_absolute_paths_inside_the_tree(self):
+        os.chdir(os.path.join(self.repo, "src", "sub"))
+        rc, _, err = run_cli(["restore", self.sid, "../../a.txt", "--no-backup"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(helpers.read_file(self.repo, "a.txt"), b"root-v1")
+        rc, _, err = run_cli(["restore", self.sid,
+                              os.path.join(self.repo, "src", "a.txt"),
+                              "--no-backup"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(helpers.read_file(self.repo, "src/a.txt"), b"src-v1")
+
+    def test_path_outside_the_work_tree_is_rejected(self):
+        os.chdir(os.path.join(self.repo, "src"))
+        for argv in (["../../a.txt"], ["--dir", "../.."], ["/etc/hosts"]):
+            rc, _, err = run_cli(["restore", self.sid] + argv)
+            self.assertEqual(rc, 2, argv)
+            self.assertIn("outside the work tree", err)
+        self.assertEqual(helpers.read_file(self.repo, "a.txt"), b"root-v2")
+
+
 if __name__ == "__main__":
     unittest.main()

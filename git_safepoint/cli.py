@@ -226,6 +226,29 @@ def _interactive_restore(repo: str, args: argparse.Namespace) -> int:
     return rstatus
 
 
+def _to_repo_relative(repo: str, base: str, path: str) -> Optional[str]:
+    """Map a user-given ``<path>`` / ``--dir`` to a work-tree-root-relative path.
+
+    A relative path is read against ``base`` -- the directory the command was
+    pointed at (``--repo``, which defaults to the cwd) -- the way git reads a
+    pathspec, so ``cd repo/src; restore <id> a.txt`` means ``src/a.txt`` and not
+    the root ``a.txt``. Absolute paths are accepted too. Returns None when the
+    path falls outside the work tree.
+
+    Only the PARENT directory is resolved through symlinks (``/tmp`` vs
+    ``/private/tmp``): the final component is the snapshot entry itself and may
+    be a symlink, or may no longer exist at all.
+    """
+    joined = os.path.normpath(os.path.join(os.path.abspath(base), path))
+    parent, name = os.path.split(joined)
+    target = os.path.join(os.path.realpath(parent), name) if name else \
+        os.path.realpath(parent)
+    rel = os.path.relpath(target, os.path.realpath(repo))
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        return None
+    return rel.replace(os.sep, "/")
+
+
 def cmd_restore(repo: str, args: argparse.Namespace) -> int:
     no_backup = args.no_backup
     if args.interactive:
@@ -255,6 +278,18 @@ def cmd_restore(repo: str, args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    for attr in ("path", "dir"):
+        given = getattr(args, attr)
+        if not given:
+            continue
+        rel = _to_repo_relative(repo, args.repo, given)
+        if rel is None:
+            print(
+                "restore: {0} is outside the work tree {1}".format(given, repo),
+                file=sys.stderr,
+            )
+            return 2
+        args = argparse.Namespace(**{**vars(args), attr: rel})
     if args.all:
         if not args.yes and sys.stdin.isatty():
             try:
@@ -699,8 +734,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rest.add_argument(
         "id", nargs="?", default=None, help="snapshot id (or full ref)"
     )
-    p_rest.add_argument("path", nargs="?", default=None, help="file to restore")
-    p_rest.add_argument("--dir", default=None, help="restore a subtree")
+    p_rest.add_argument(
+        "path", nargs="?", default=None,
+        help="file to restore (relative to the cwd / --repo directory)",
+    )
+    p_rest.add_argument(
+        "--dir", default=None,
+        help="restore a subtree (relative to the cwd / --repo directory)",
+    )
     p_rest.add_argument("--all", action="store_true", help="restore everything")
     p_rest.add_argument(
         "--interactive",

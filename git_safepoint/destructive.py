@@ -20,6 +20,8 @@ from typing import List
 DESTRUCTIVE_VERBS = {
     "rm",
     "rmdir",
+    # ``unlink FILE`` removes a file exactly like ``rm FILE``.
+    "unlink",
     "mv",
     "truncate",
     "dd",
@@ -72,12 +74,22 @@ _GIT_WORKTREE_DESTRUCTIVE_SUBS = {"remove", "prune", "move", "repair"}
 # `git branch` is only destructive with a delete flag (`-D` / `-d` / `--delete`).
 _GIT_BRANCH_DELETE_FLAGS = {"-D", "-d", "--delete"}
 
-# Commands that are only destructive when a specific in-place flag is present.
-# e.g. ``sed -i``, ``awk -i inplace``, ``perl -i``.
+# Commands that are only destructive when a specific in-place flag is present
+# (``sed -i``, ``awk -i inplace``, ``perl -i``). Same spec shape as
+# DESTRUCTIVE_CLUSTER_FLAG_CMDS: bare single characters are short-option letters
+# matched anywhere in a dashed bundle -- the in-place flag is routinely bundled
+# (``perl -pi``, ``perl -0pi``, ``sed -Ei``, ``sed -ni``) -- and entries starting
+# with ``--`` are long options matched whole or as ``--opt=VALUE``. The bundle
+# scan stops at an option that consumes the rest of the token
+# (_CLUSTER_VALUE_OPTS), so ``sed -fix.sed`` / ``awk -Fi`` do not fire.
 DESTRUCTIVE_FLAG_CMDS: "dict[str, set[str]]" = {
-    "sed":  {"-i", "--in-place"},
-    "awk":  {"-i"},
-    "perl": {"-i"},
+    # ``I`` is BSD sed's in-place flag (``sed -I .bak``).
+    "sed":  {"i", "I", "--in-place"},
+    # gawk's ``-i inplace`` / ``--include=inplace``. Any include fires (an
+    # accepted, deduped over-fire) rather than parse the library name.
+    "awk":  {"i", "--include"},
+    "gawk": {"i", "--include"},
+    "perl": {"i"},
 }
 
 # Overwrite class (#3) whose trigger is a SHORT option that is normally
@@ -118,6 +130,14 @@ _CLUSTER_VALUE_OPTS: "dict[str, set[str]]" = {
     # stop list: ``-e``'s value in ``rsync -eplink src/ dst/`` ends in an ``n``
     # that would otherwise read as --dry-run.
     "rsync": set("efBTM"),
+    # In-place editors: a script, script file, include dir, module, ... glued to
+    # its option is not a flag bundle (``sed -fix.sed``, ``perl -Iinc``,
+    # ``awk -Fi``). perl's ``-0`` / ``-l`` take optional DIGITS, which the
+    # in-place scan steps over instead of stopping (``perl -0777pi``).
+    "sed": set("efl"),
+    "awk": set("fvFeElWopdL"),
+    "gawk": set("fvFeElWopdL"),
+    "perl": set("eEIMmxCFdD"),
 }
 
 # Wrapper commands to peel off before reading the real verb. These run the
@@ -519,22 +539,26 @@ def segment_is_destructive(tokens: List[str]) -> bool:
         if sub == "worktree" and any(
                 t in _GIT_WORKTREE_DESTRUCTIVE_SUBS for t in tokens):
             return True
-    # Flag-gated in-place editors: sed -i, awk -i, perl -i, and glued suffix
-    # forms like ``sed -i.bak`` (a short ``-i`` flag followed by a backup suffix).
-    # The glued ``-i*`` match also fires on awk's unrelated ``-include`` (an extra,
-    # deduped snapshot): an accepted over-fire -- the safe direction,
-    # since narrowing it would risk MISSING a real ``sed -ibak`` in-place edit.
+    # Flag-gated in-place editors: sed -i, awk -i, perl -i, including bundled
+    # (``perl -pi``, ``sed -Ei``) and glued-suffix (``sed -i.bak``) forms. Only
+    # dashed tokens before ``--`` are scanned, so a script argument such as
+    # ``sed -e s/i/x/ f`` cannot fire. A script that is itself a separate
+    # dash-led token (``sed -e -i ...``) may over-fire: a harmless extra snapshot.
     if verb in DESTRUCTIVE_FLAG_CMDS:
-        flags = DESTRUCTIVE_FLAG_CMDS[verb]
+        spec = DESTRUCTIVE_FLAG_CMDS[verb]
+        letters = {s for s in spec if not s.startswith("--")}
+        long_opts = {s for s in spec if s.startswith("--")}
+        value_opts = _CLUSTER_VALUE_OPTS.get(verb, set())
         for t in tokens[1:]:
-            if t in flags:
-                return True
-            for f in flags:
-                # ``-i=...`` / ``--in-place=...`` or a short ``-i`` with a glued
-                # suffix (``-i.bak``). Restrict the glued case to 2-char flags so
-                # ``--in-place`` does not match unrelated long options.
-                if t.startswith(f + "=") or (len(f) == 2 and t.startswith(f)):
+            if t == "--":
+                break
+            if t.startswith("--"):
+                if any(t == o or t.startswith(o + "=") for o in long_opts):
                     return True
+                continue
+            if t.startswith("-") and _cluster_triggers(
+                    t[1:], letters, value_opts, skip_digits=True):
+                return True
     # Clustered short options (``tar -xzf``, ``ln -sf``). Only dashed tokens are
     # scanned, plus tar's dashless leading bundle (``tar xzf a.tar``) which is
     # restricted to the FIRST argument so an ordinary filename containing the
@@ -567,7 +591,8 @@ def segment_is_destructive(tokens: List[str]) -> bool:
     return False
 
 
-def _cluster_triggers(cluster: str, letters: "set[str]", value_opts: "set[str]") -> bool:
+def _cluster_triggers(cluster: str, letters: "set[str]", value_opts: "set[str]",
+                      skip_digits: bool = False) -> bool:
     """True when a short-option bundle contains a trigger letter.
 
     Scans left to right and stops at the first option that consumes the rest of
@@ -576,13 +601,18 @@ def _cluster_triggers(cluster: str, letters: "set[str]", value_opts: "set[str]")
     ``tar -xvfbackup.tar`` fires because ``x`` precedes ``f``, while
     ``tar -tvfxyz.tar`` does not, because the ``x`` sits inside the file name.
     A non-letter before any value option means this is not an option bundle at
-    all (a path, a number), so stop rather than guess.
+    all (a path, a number), so stop rather than guess. ``skip_digits`` steps over
+    digits instead (perl's ``-0777pi``: ``-0`` takes optional digits); it is only
+    used on the trigger side, never for the no-write scan, where reading further
+    could only turn a real write into a "safe" verdict.
     """
     for char in cluster:
         if char in letters:
             return True
         if char in value_opts:
             return False
+        if skip_digits and char.isdigit():
+            continue
         if not char.isalpha():
             return False
     return False

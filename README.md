@@ -86,7 +86,8 @@ git-safepoint --repo . list --json
 # Diff between two snapshots (or vs current work tree)
 git-safepoint --repo . diff <id1> [<id2>] [--path FILE]
 
-# Restore a single file
+# Restore a single file (<path> and --dir are relative to the current directory,
+# or to --repo when given, like git pathspecs; paths outside the work tree are refused)
 git-safepoint --repo . restore <id> path/to/lost-file.txt
 
 # Restore a subtree or everything
@@ -259,6 +260,8 @@ The hook's destructive-command detection uses a verb-allowlist approach optimize
 - `find . -delete` — verb is `find`; the deletion is expressed as a *flag*, not a head verb
 
 The **overwrite class** — commands that replace an existing destination rather than deleting it — *is* covered: `cp`, `rsync` and `install` fire on the verb. `tar`, `ln -f` and `unzip -o` fire on their clustered short options, including tar's dashless form (`tar xzf`). For tar, every *archive-writing* mode counts (`-x` extract, and also `-c`/`-r`/`-u`/`-A`, because writing an archive truncates an existing file of that name); only `-t` (list) is treated as read-only. Attached option values are parsed rather than rejected, so `tar -xvfbackup.tar` fires while `tar -tvfxyz.tar` does not — the scan stops at the option that consumes the rest of the token, so an `x` living inside a file name is not mistaken for the extract flag. Non-overwriting forms deliberately stay quiet: `ln -s` without `-f` (fails instead of replacing) and a bare `unzip` (prompts first).
+
+In-place editors (`sed`, `perl`, `awk`/`gawk`) fire on their in-place flag even when it is bundled with other short options — `perl -pi`, `perl -0777pi`, `perl -lpi`, `sed -Ei`, `sed -ni`, `sed -i.bak`, BSD `sed -I`, `sed --in-place[=SUFFIX]`, `gawk -i inplace`. Only option bundles before `--` are scanned, and the scan stops at an option that takes the rest of the token (`sed -fix.sed`, `awk -Fi`), so script text such as `sed -e s/i/x/` or `perl -e 'print "-i"'` does not fire. In-place editing by other tools (e.g. `ruby -i`) is not recognised.
 
 The git-subcommand allowlist (`checkout`/`switch`/`restore`/`reset`/`clean`/`rm`/`stash`, plus `branch -D`) is deliberately narrow: recovery/abort subcommands that can touch the work tree — `rebase`/`merge`/`am`/`cherry-pick --abort`, `read-tree -u`, `checkout-index -f`, `worktree remove` — are **not** individually thorough-mode triggers. Most refuse to run with conflicting uncommitted changes (so they don't silently destroy unsaved work), and any residual case is covered by conservative mode below; the trade-off keeps the false-positive rate near zero.
 

@@ -269,6 +269,42 @@ class DestructiveWrapperValue(unittest.TestCase):
         self.assertFalse(looks_destructive("sudo -u root ls -la"))
 
 
+# In-place editors whose in-place flag is BUNDLED with other short options.
+# Shared by the Python unit test and the zsh parity table below.
+INPLACE_FIRE = (
+    "perl -pi -e 's/a/b/' f", "perl -0pi -e 's/a/b/' f",
+    "perl -0777pi -e 's/a/b/' f", "perl -lpi -e 's/a/b/' f",
+    "perl -pi.bak -e 's/a/b/' f", "perl -i -pe 's/a/b/' f",
+    "sed -Ei 's/a/b/' f", "sed -ni 's/a/b/p' f", "sed -i.bak s/a/b/ f",
+    "sed -i s/a/b/ f", "sed --in-place s/a/b/ f",
+    "sed --in-place=.bak s/a/b/ f", "sed -e s/a/b/ -i f", "sed -I .bak s/a/b/ f",
+    "awk -i inplace '{print}' f", "gawk -i inplace '{print}' f",
+    "unlink a", "sudo unlink a",
+)
+INPLACE_NO_FIRE = (
+    "sed -e s/i/x/ f", "sed -n s/i/x/p f", "sed -E 's/i+/x/' f",
+    "sed -f script.sed f", "sed -fix.sed f", "sed s/i/x/ f",
+    "perl -e 'print \"-i\"'", "perl -pe 's/i/x/' f", "perl -le 'print 1'",
+    "perl -Mstrict -e 1", "perl -Iinc -e 1",
+    "awk -F i '{print}' f", "awk -Fi '{print}' f", "awk -vi=1 '{print i}' f",
+    "grep -i x f", "sed -- -i f",
+)
+
+
+class InPlaceBundledFlags(unittest.TestCase):
+    """In-place flags bundled with other short options (``perl -pi``, ``sed -Ei``)
+    were missed because only a leading ``-i`` was matched. A miss means NO
+    snapshot before the file is rewritten."""
+
+    def test_bundled_inplace_fires(self):
+        for cmd in INPLACE_FIRE:
+            self.assertTrue(looks_destructive(cmd), cmd)
+
+    def test_script_and_value_args_do_not_fire(self):
+        for cmd in INPLACE_NO_FIRE:
+            self.assertFalse(looks_destructive(cmd), cmd)
+
+
 class XargsAndWrappersRegression(unittest.TestCase):
     """R1: `xargs -i rm {}` must still be detected (the -i alias is glued)."""
 
@@ -325,8 +361,8 @@ class ZshAdapterMirrorSyncTest(unittest.TestCase):
 
     def test_inplace_cmds_in_sync(self):
         self.assertEqual(
-            _parse_zsh_array(self.zsh, "_GSP_INPLACE_CMDS"),
-            set(destructive.DESTRUCTIVE_FLAG_CMDS),
+            _parse_zsh_assoc(self.zsh, "_GSP_INPLACE_FLAGS"),
+            {k: set(v) for k, v in destructive.DESTRUCTIVE_FLAG_CMDS.items()},
         )
 
     def test_cluster_flags_in_sync(self):
@@ -585,7 +621,7 @@ class ZshAdapterBehaviourParityTest(unittest.TestCase):
         "git am --abort", "git revert --abort", "git apply patch.diff",
         "git checkout-index -a -f", "git worktree remove wt",
         "git worktree prune", "git worktree list", "git worktree add ../wt",
-    ]
+    ] + list(INPLACE_FIRE) + list(INPLACE_NO_FIRE)
 
     @classmethod
     def setUpClass(cls):

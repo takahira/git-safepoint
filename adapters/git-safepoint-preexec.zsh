@@ -21,11 +21,11 @@
 # (an extra snapshot) is harmless; a miss leaves you unprotected, so when in
 # doubt this list errs toward firing.
 # NOTE: all six mirrored tables below (_GSP_VERBS / _GSP_GIT_SUBCMDS /
-# _GSP_INPLACE_CMDS / _GSP_CLUSTER_FLAGS / _GSP_WRAPPERS / _GSP_WRAPPER_VALOPTS)
+# _GSP_INPLACE_FLAGS / _GSP_CLUSTER_FLAGS / _GSP_WRAPPERS / _GSP_WRAPPER_VALOPTS)
 # are sync-checked against destructive.py by
 # tests/test_destructive.py::ZshAdapterMirrorSyncTest -- edit both sides together
 # or that test fails.
-typeset -ga _GSP_VERBS=(rm rmdir mv truncate dd shred gzip bzip2 xz patch \
+typeset -ga _GSP_VERBS=(rm rmdir unlink mv truncate dd shred gzip bzip2 xz patch \
   cp rsync install)
 # Sequencer commands (merge/rebase/cherry-pick/revert/am) rewind or rewrite the
 # work tree via --abort/--quit/--skip and can leave a half-applied state over
@@ -35,7 +35,17 @@ typeset -ga _GSP_GIT_SUBCMDS=(checkout switch restore reset clean rm stash \
   merge rebase cherry-pick revert am apply checkout-index)
 # `git worktree` only touches files for these; `list`/`add` must not fire.
 typeset -ga _GSP_GIT_WORKTREE_SUBS=(remove prune move repair)
-typeset -ga _GSP_INPLACE_CMDS=(sed perl awk)   # destructive only with -i
+# In-place editors, destructive only with their in-place flag. Same spec shape as
+# _GSP_CLUSTER_FLAGS: the flag is routinely bundled (`perl -pi`, `perl -0pi`,
+# `sed -Ei`), so letters are matched anywhere in a dashed bundle; `--` entries
+# match whole or as `--opt=VALUE`. Mirrors destructive.py DESTRUCTIVE_FLAG_CMDS.
+typeset -gA _GSP_INPLACE_FLAGS
+_GSP_INPLACE_FLAGS=(
+  sed  "i I --in-place"
+  awk  "i --include"
+  gawk "i --include"
+  perl "i"
+)
 # Overwrite class gated on a CLUSTERED short option (`tar -xzf`, `ln -sf`,
 # `unzip -qo`). Bare letters are short-option letters; `--` entries match whole.
 # Mirrors destructive.py DESTRUCTIVE_CLUSTER_FLAG_CMDS.
@@ -54,6 +64,10 @@ _GSP_CLUSTER_VALUE_OPTS=(
   ln    "t S"
   unzip "d x"
   rsync "e f B T M"
+  sed   "e f l"
+  awk   "f v F e E l W o p d L"
+  gawk  "f v F e E l W o p d L"
+  perl  "e E I M m x C F d D"
 )
 # Provably-no-write modes: recognising them keeps the preexec path from rehashing
 # the whole tree for a command that cannot touch it. Mirrors destructive.py
@@ -354,12 +368,38 @@ _git_safepoint_is_destructive() {
         (( _hastgt )) && return 0
       fi
     fi
-    # In-place editors: sed -i / perl -i / awk -i (and glued forms like -i.bak).
-    if (( ${_GSP_INPLACE_CMDS[(Ie)$verb]} )); then
-      for a in "${sw[@]:1}"; do
-        case "$a" in
-          -i|-i*|--in-place|--in-place=*) return 0 ;;
-        esac
+    # In-place editors: sed -i / perl -i / awk -i, including bundled (`perl -pi`,
+    # `sed -Ei`) and glued-suffix (`sed -i.bak`) forms. Only dashed tokens before
+    # `--` are scanned, so a script argument (`sed -e s/i/x/ f`) cannot fire. The
+    # bundle scan stops at an option that consumes the rest of the token
+    # (`sed -fix.sed`, `awk -Fi`) and steps over digits (`perl -0777pi`).
+    if [[ -n "${_GSP_INPLACE_FLAGS[$verb]}" ]]; then
+      for _tok in "${sw[@]:1}"; do
+        [[ "$_tok" == "--" ]] && break
+        if [[ "$_tok" == --* ]]; then
+          for _spec in ${=_GSP_INPLACE_FLAGS[$verb]}; do
+            [[ "$_spec" == --* ]] || continue
+            [[ "$_tok" == "$_spec" || "$_tok" == "$_spec"=* ]] && return 0
+          done
+          continue
+        fi
+        [[ "$_tok" == -* ]] || continue
+        _cluster="${_tok#-}"
+        _i=1
+        _stop=0
+        while (( _i <= ${#_cluster} )); do
+          _ch="${_cluster[$_i]}"
+          for _spec in ${=_GSP_INPLACE_FLAGS[$verb]}; do
+            [[ "$_spec" == --* ]] && continue
+            [[ "$_ch" == "$_spec" ]] && return 0
+          done
+          for _spec in ${=_GSP_CLUSTER_VALUE_OPTS[$verb]}; do
+            [[ "$_ch" == "$_spec" ]] && _stop=1 && break
+          done
+          (( _stop )) && break
+          [[ "$_ch" == [a-zA-Z0-9] ]] || break
+          (( _i++ ))
+        done
       done
     fi
     # Overwrite class gated on a clustered short option (tar -xzf / ln -sf /

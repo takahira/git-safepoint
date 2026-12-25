@@ -17,6 +17,7 @@ jobs:
     # private mirror so a stray release there cannot fail the publish step.
     if: github.repository == 'takahira/git-safepoint'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment:
       name: pypi
       url: https://pypi.org/p/git-safepoint
